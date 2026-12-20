@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    container_name: coldchain-network-postgres
+    environment:
+      POSTGRES_USER: coldchain_net
+      POSTGRES_PASSWORD: coldchain_net_dev_password
+      POSTGRES_DB: coldchain_net
+    ports:
+      - "16006:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coldchain_net -d coldchain_net"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
