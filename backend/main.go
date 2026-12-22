@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -31,8 +35,12 @@ func (s *Server) initSchema(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, _ = s.pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;`)
-	_, _ = s.pool.Exec(ctx, `SELECT create_hypertable('custody_events', 'recorded_at', if_not_exists => TRUE, migrate_data => TRUE);`)
+	if _, err := s.pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;`); err != nil {
+		log.Printf("timescaledb extension notice: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `SELECT create_hypertable('custody_events', 'recorded_at', if_not_exists => TRUE, migrate_data => TRUE);`); err != nil {
+		log.Printf("hypertable notice: %v", err)
+	}
 
 	var count int
 	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM custody_events`).Scan(&count); err == nil && count == 0 {
@@ -52,7 +60,9 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	if payload != nil {
+		_ = json.NewEncoder(w).Encode(payload)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -61,7 +71,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var count int
-	_ = s.pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM custody_events`).Scan(&count)
+	if err := s.pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM custody_events`).Scan(&count); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "error", "error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "coldchain-network-api", "events": count})
 }
 
@@ -70,10 +83,19 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNoContent, nil)
 		return
 	}
-	rows, err := s.pool.Query(r.Context(), `
+	shipmentFilter := strings.TrimSpace(r.URL.Query().Get("shipment_code"))
+	query := `
 		SELECT id, recorded_at, shipment_code, party_name, hub_location, temp_c, excursion_flag, signature_hash
-		FROM custody_events ORDER BY recorded_at DESC LIMIT 40
-	`)
+		FROM custody_events
+	`
+	var args []any
+	if shipmentFilter != "" {
+		query += ` WHERE shipment_code = $1`
+		args = append(args, shipmentFilter)
+	}
+	query += ` ORDER BY recorded_at DESC LIMIT 40`
+
+	rows, err := s.pool.Query(r.Context(), query, args...)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -120,6 +142,23 @@ func (s *Server) handleHandover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	body.ShipmentCode = strings.TrimSpace(body.ShipmentCode)
+	body.PartyName = strings.TrimSpace(body.PartyName)
+	body.HubLocation = strings.TrimSpace(body.HubLocation)
+	body.SignatureHash = strings.TrimSpace(body.SignatureHash)
+	if body.ShipmentCode == "" || body.PartyName == "" || body.HubLocation == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "shipment_code, party_name, and hub_location are required"})
+		return
+	}
+	if body.TempC < -80 || body.TempC > 60 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "temp_c must be between -80 and 60"})
+		return
+	}
+	if body.SignatureHash == "" {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%.2f", body.ShipmentCode, body.PartyName, body.HubLocation, body.TempC)))
+		body.SignatureHash = "sig-" + hex.EncodeToString(sum[:6])
+	}
+
 	excursion := IsTemperatureExcursion(body.TempC, 2.0, 8.0)
 	var id int64
 	err := s.pool.QueryRow(r.Context(), `
@@ -131,7 +170,15 @@ func (s *Server) handleHandover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "excursion_flag": excursion})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "excursion_flag": excursion, "signature_hash": body.SignatureHash})
+}
+
+func (s *Server) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/custody/overview", s.handleOverview)
+	mux.HandleFunc("/api/custody/handover", s.handleHandover)
+	return mux
 }
 
 func main() {
@@ -155,11 +202,6 @@ func main() {
 		log.Fatalf("schema error: %v", err)
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/health", srv.handleHealth)
-	mux.HandleFunc("/api/custody/overview", srv.handleOverview)
-	mux.HandleFunc("/api/custody/handover", srv.handleHandover)
-
 	log.Printf("ColdChain Network API listening on 127.0.0.1:%s", port)
-	log.Fatal(http.ListenAndServe("127.0.0.1:"+port, mux))
+	log.Fatal(http.ListenAndServe("127.0.0.1:"+port, srv.routes()))
 }
