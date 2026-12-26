@@ -54,11 +54,46 @@ func (s *Server) initSchema(ctx context.Context) error {
 	return nil
 }
 
+func parseAllowedOrigins(raw string) map[string]bool {
+	origins := map[string]bool{}
+	if strings.TrimSpace(raw) == "" {
+		raw = "http://localhost:13606,http://127.0.0.1:13606"
+	}
+	for _, item := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(item)
+		if trimmed != "" && trimmed != "*" {
+			origins[trimmed] = true
+		}
+	}
+	return origins
+}
+
+func corsMiddleware(allowed map[string]bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			if !allowed[origin] {
+				if r.Method == http.MethodOptions {
+					http.Error(w, "origin not allowed", http.StatusForbidden)
+					return
+				}
+			} else {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 	w.WriteHeader(status)
 	if payload != nil {
 		_ = json.NewEncoder(w).Encode(payload)
@@ -173,12 +208,12 @@ func (s *Server) handleHandover(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "excursion_flag": excursion, "signature_hash": body.SignatureHash})
 }
 
-func (s *Server) routes() *http.ServeMux {
+func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/custody/overview", s.handleOverview)
 	mux.HandleFunc("/api/custody/handover", s.handleHandover)
-	return mux
+	return corsMiddleware(parseAllowedOrigins(os.Getenv("ALLOWED_ORIGINS")), mux)
 }
 
 func main() {
