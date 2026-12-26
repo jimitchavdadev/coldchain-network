@@ -35,3 +35,7 @@ cd ../frontend && npm install && npm run dev
 
 - No authentication/authorization layer and permissive CORS (`*`) for local demo use.
 - Handover signatures are SHA-256 digests of handover metadata rather than asymmetric PKI signatures.
+
+## License
+
+Copyright 2026 Jimit Chavda. Licensed under the [Apache License, Version 2.0](LICENSE).
